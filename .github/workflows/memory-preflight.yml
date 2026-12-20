@@ -1,0 +1,132 @@
+name: Memory cgroup preflight
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Check live memory limits
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 30s docker pull --quiet docker.io/library/busybox:1.37.0
+          probe_image=$(docker image inspect --format '{{.Id}}' docker.io/library/busybox:1.37.0)
+          python3 -B - "$probe_image" <<'PY_PROBE'
+          """Source-free cgroup v2 probe for an approved GitHub-hosted Linux runner."""
+
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import subprocess
+          import sys
+          from uuid import uuid4
+
+          LIMIT = 3 * 1024**3
+          CGROUP = Path("/sys/fs/cgroup")
+
+
+          def docker(*args):
+              return subprocess.check_output(["docker", *args], text=True, timeout=15).strip()
+
+
+          def mount_has_full_hierarchy():
+              for line in Path("/proc/self/mountinfo").read_text().splitlines():
+                  entry, separator, fs = line.partition(" - ")
+                  fields = entry.split()
+                  if separator and fields[3:5] == ["/", str(CGROUP)] and fs.split()[0] == "cgroup2":
+                      return True
+              return False
+
+
+          def sample(container):
+              pid = int(docker("inspect", "--format", "{{.State.Pid}}", container))
+              if pid < 1:
+                  raise RuntimeError("Probe process is not running")
+              member = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+              paths = [line.removeprefix("0::") for line in member if line.startswith("0::")]
+              if len(paths) != 1:
+                  raise RuntimeError(f"Expected one cgroup v2 membership for PID {pid}")
+              path = PurePosixPath(paths[0])
+              if not path.is_absolute() or path == PurePosixPath("/") or ".." in path.parts:
+                  raise RuntimeError(f"Expected a child cgroup for PID {pid}: {path}")
+              leaf = CGROUP.joinpath(*path.parts[1:])
+              if str(pid) not in (leaf / "cgroup.procs").read_text().splitlines():
+                  raise RuntimeError(f"PID {pid} is missing from its leaf")
+
+              chain = {}
+              current = leaf
+              while True:
+                  limit_file = current / "memory.max"
+                  if limit_file.exists():
+                      raw = limit_file.read_text().strip()
+                      chain[str(current)] = None if raw == "max" else int(raw)
+                  elif current != CGROUP:
+                      raise RuntimeError(f"Missing kernel memory ceiling at {limit_file}")
+                  if current == CGROUP:
+                      break
+                  current = current.parent
+              finite = [limit for limit in chain.values() if limit is not None]
+              return {
+                  "container": container, "pid": pid, "cgroup": str(leaf),
+                  "chain_bytes": chain, "effective_bytes": min(finite, default=None),
+              }
+
+
+          def validate(app, browser):
+              if app["pid"] == browser["pid"] or app["cgroup"] == browser["cgroup"]:
+                  raise RuntimeError("Probes share a process or leaf cgroup")
+              for workload in (app, browser):
+                  leaf, chain = workload["cgroup"], workload["chain_bytes"]
+                  if chain[leaf] != LIMIT or workload["effective_bytes"] != LIMIT:
+                      raise RuntimeError(f"PID {workload['pid']} does not have an independent 3 GiB limit")
+              for group in app["chain_bytes"].keys() & browser["chain_bytes"].keys():
+                  ceiling = app["chain_bytes"][group]
+                  if ceiling != browser["chain_bytes"][group] or (ceiling is not None and ceiling < 2 * LIMIT):
+                      raise RuntimeError(f"Shared ancestor prevents independent 3 GiB budgets: {group}")
+
+
+          def main(image):
+              if sys.platform != "linux" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+                  raise RuntimeError("Run only on an approved GitHub-hosted Linux runner")
+              if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+                  raise ValueError("Supply the local ID of the approved public probe image")
+              if os.environ.get("DOCKER_HOST") or os.environ.get("DOCKER_CONTEXT"):
+                  raise RuntimeError("Require Docker on this runner, without a daemon override")
+              if (
+                  docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+                  != "unix:///var/run/docker.sock"
+                  or not mount_has_full_hierarchy()
+              ):
+                  raise RuntimeError("Need the local Docker socket and full cgroup v2 hierarchy")
+              containers = {}
+              try:
+                  for role in ("app", "browser"):
+                      name = f"memory-probe-{role}-{uuid4().hex}"
+                      # Track the unique name before launch so a timeout still gets cleanup.
+                      containers[role] = name
+                      docker(
+                          "run", "-d", "--rm", "--pull=never", "--name", name,
+                          "--network=none", "--read-only", "--cap-drop=ALL",
+                          "--security-opt=no-new-privileges", f"--memory={LIMIT}",
+                          "--entrypoint", "/bin/sleep", image, "120",
+                      )
+                  samples = {role: sample(name) for role, name in containers.items()}
+                  print(json.dumps(samples, indent=2, sort_keys=True), flush=True)
+                  validate(samples["app"], samples["browser"])
+                  for role, name in containers.items():
+                      if sample(name) != samples[role]:
+                          raise RuntimeError(f"{role} PID, membership or limits changed during the probe")
+                  print("PASS: two live PIDs in separate cgroups, each limited to 3221225472 bytes")
+              finally:
+                  for name in containers.values():
+                      subprocess.run(["docker", "rm", "-f", name], check=False, timeout=15)
+
+
+          if __name__ == "__main__":
+              if len(sys.argv) != 2:
+                  raise SystemExit("Usage: python3 cgroup-preflight.py sha256:<approved-local-image-id>")
+              main(sys.argv[1])
+          PY_PROBE
